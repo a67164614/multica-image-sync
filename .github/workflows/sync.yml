@@ -1,0 +1,88 @@
+name: Sync Multica images to domestic registry
+
+on:
+  workflow_dispatch:
+  schedule:
+    # UTC 21:15 = Asia/Shanghai 05:15; hosted schedules may be delayed.
+    - cron: '15 21 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: multica-domestic-publish
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      ACR_REGISTRY: ${{ vars.ACR_REGISTRY }}
+      ACR_NAMESPACE: ${{ vars.ACR_NAMESPACE }}
+      MIRROR_PLATFORM: ${{ vars.MIRROR_PLATFORM || 'linux/amd64' }}
+    steps:
+      - name: Check out this sync repository
+        uses: actions/checkout@v4
+
+      - name: Prepare temporary Docker configuration
+        shell: bash
+        run: |
+          install -d -m 700 "$RUNNER_TEMP/multica-docker"
+          echo "DOCKER_CONFIG=$RUNNER_TEMP/multica-docker" >> "$GITHUB_ENV"
+          echo "REGISTRY_AUTH_FILE=$RUNNER_TEMP/multica-docker/config.json" >> "$GITHUB_ENV"
+
+      - name: Validate configuration
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, re
+          checks = {
+              'ACR_REGISTRY': r'[a-z0-9][a-z0-9.-]*(?::[0-9]+)?',
+              'ACR_NAMESPACE': r'[a-z0-9][a-z0-9_-]*',
+              'MIRROR_PLATFORM': r'linux/(?:amd64|arm64)',
+          }
+          for key, pattern in checks.items():
+              if not re.fullmatch(pattern, os.environ.get(key, '')):
+                  raise SystemExit('Missing or invalid repository variable: ' + key)
+          PY
+
+      - name: Install image copier
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y skopeo
+
+      - name: Log in to domestic registry
+        env:
+          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
+        shell: bash
+        run: |
+          test -n "$ACR_USERNAME"
+          test -n "$ACR_PASSWORD"
+          mkdir -p "$DOCKER_CONFIG"
+          chmod 700 "$DOCKER_CONFIG"
+          printf '%s' "$ACR_PASSWORD" | docker login "$ACR_REGISTRY" --username "$ACR_USERNAME" --password-stdin
+
+      - name: Copy both images, verify digests, then publish catalog
+        shell: bash
+        run: |
+          python3 sync.py \
+            --prefix "$ACR_REGISTRY/$ACR_NAMESPACE" \
+            --platform "$MIRROR_PLATFORM" \
+            --release "sync-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            | tee sync-result.json
+          {
+            echo '### Multica mirror synchronization'
+            echo '```json'
+            cat sync-result.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove temporary registry credentials
+        if: always()
+        shell: bash
+        run: |
+          if [ -n "${REGISTRY_AUTH_FILE:-}" ]; then
+            rm -f "$REGISTRY_AUTH_FILE"
+          fi
