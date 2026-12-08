@@ -58,6 +58,43 @@ def source_image(name, platform):
     return source, selected, labels
 
 
+def published_catalog(marker, platform):
+    """Return the catalog currently behind :current, or None when it is absent."""
+    try:
+        config = json.loads(skopeo('inspect', '--config', 'docker://' + marker + ':current'))
+    except (subprocess.CalledProcessError, OSError, ValueError):
+        return None
+    label = (config.get('config', {}).get('Labels') or {}).get(LABEL)
+    if not isinstance(label, str):
+        return None
+    try:
+        data = json.loads(label)
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or data.get('platform') != platform:
+        return None
+    return data
+
+
+def destination_intact(repository, sha):
+    """A deleted or emptied repository must not look like an unchanged publish."""
+    try:
+        return digest(skopeo('inspect', '--raw', 'docker://' + repository + '@' + sha)) == sha
+    except (subprocess.CalledProcessError, OSError):
+        return False
+
+
+def build_catalog(marker, platform, catalog, tag):
+    with tempfile.TemporaryDirectory(prefix='multica-catalog-') as folder:
+        content = json.dumps(catalog, separators=(',', ':'))
+        pathlib.Path(folder, 'Dockerfile').write_text(
+            'FROM scratch\nLABEL ' + LABEL + '=' + json.dumps(content) + '\nCMD ["/catalog"]\n',
+            encoding='utf-8'
+        )
+        run('docker', 'build', '--platform', platform, '-t', marker + ':' + tag, folder)
+    run('docker', 'push', marker + ':' + tag)
+
+
 def publish(prefix, platform, release):
     if not re.fullmatch(r'[a-z0-9][a-z0-9.:-]*/[a-z0-9][a-z0-9._/-]*', prefix):
         raise ValueError('invalid destination registry/namespace')
@@ -75,28 +112,47 @@ def publish(prefix, platform, release):
     if revisions[0] != revisions[1] or not re.fullmatch(r'[0-9a-fA-F]{7,64}', revisions[0]):
         raise ValueError('backend/frontend revision mismatch or missing revision')
 
-    catalog = {'schema': 1, 'release': release,
-               'synced_at': dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
-               'platform': platform, 'version': versions[0], 'revision': revisions[0]}
-    for role, name, (source, sha, _) in zip(('backend', 'frontend'), names, images):
-        repository = prefix + '/' + name
-        ref = repository + ':' + release
-        skopeo('copy', '--preserve-digests', 'docker://' + source + '@' + sha, 'docker://' + ref)
-        actual = digest(skopeo('inspect', '--raw', 'docker://' + ref))
-        if actual != sha:
+    stamp = dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    marker = prefix + '/multica-catalog'
+    entries = {'backend': {'repository': prefix + '/' + names[0], 'digest': images[0][1]},
+               'frontend': {'repository': prefix + '/' + names[1], 'digest': images[1][1]}}
+
+    previous = published_catalog(marker, platform)
+    unchanged = (
+        previous is not None
+        and previous.get('version') == versions[0]
+        and previous.get('revision') == revisions[0]
+        and all(previous.get(role, {}).get('repository') == entries[role]['repository']
+                and previous.get(role, {}).get('digest') == entries[role]['digest']
+                for role in entries)
+        and all(destination_intact(entries[role]['repository'], entries[role]['digest'])
+                for role in entries)
+    )
+
+    if unchanged:
+        # Nothing new upstream: only refresh the timestamp so the catalog cannot expire,
+        # and reuse the existing release tag instead of creating one per day.
+        catalog = {'schema': 1, 'release': previous['release'], 'synced_at': stamp,
+                   'platform': platform, 'version': versions[0], 'revision': revisions[0],
+                   'changed': False,
+                   'backend': entries['backend'], 'frontend': entries['frontend']}
+        build_catalog(marker, platform, catalog, 'current')
+        return catalog
+
+    catalog = {'schema': 1, 'release': release, 'synced_at': stamp,
+               'platform': platform, 'version': versions[0], 'revision': revisions[0],
+               'changed': True}
+    for role, image in zip(('backend', 'frontend'), images):
+        entry = entries[role]
+        skopeo('copy', '--preserve-digests', 'docker://' + image[0] + '@' + entry['digest'],
+               'docker://' + entry['repository'] + ':' + release)
+        actual = digest(skopeo('inspect', '--raw', 'docker://' + entry['repository'] + ':' + release))
+        if actual != entry['digest']:
             raise ValueError('destination digest mismatch: ' + role)
-        catalog[role] = {'repository': repository, 'digest': sha}
+        catalog[role] = entry
 
     # No running containers and no dependency on a base image for this metadata image.
-    marker = prefix + '/multica-catalog'
-    with tempfile.TemporaryDirectory(prefix='multica-catalog-') as folder:
-        content = json.dumps(catalog, separators=(',', ':'))
-        pathlib.Path(folder, 'Dockerfile').write_text(
-            'FROM scratch\nLABEL ' + LABEL + '=' + json.dumps(content) + '\nCMD ["/catalog"]\n',
-            encoding='utf-8'
-        )
-        run('docker', 'build', '--platform', platform, '-t', marker + ':' + release, folder)
-    run('docker', 'push', marker + ':' + release)
+    build_catalog(marker, platform, catalog, release)
     run('docker', 'tag', marker + ':' + release, marker + ':current')
     # This is the publication boundary. Failed copies cannot change this tag.
     run('docker', 'push', marker + ':current')
